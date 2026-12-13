@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; worker-src blob:; img-src data: blob:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; worker-src blob:; img-src data: blob:; connect-src https://api.github.com">
 <title>Reader</title>
 <style>
 *{box-sizing:border-box}
@@ -90,13 +90,14 @@ p+h1{margin-top:1.2em}
  </div>
  <div id="tools">
   <div id="type">
+  <button id="token" title="Set or remove GitHub access token" aria-label="Set or remove GitHub access token">Key</button>
   <button title="Smaller text" aria-label="Smaller text" data-size="-2">A−</button>
   <button title="Larger text" aria-label="Larger text" data-size="2">A+</button>
   <i></i>
   <button title="Decrease margins" aria-label="Decrease margins" data-gap="-1"><svg viewBox="0 0 24 24"><path d="M2 4v16M22 4v16M5 12h14M9 8l-4 4 4 4M15 8l4 4-4 4"/></svg></button>
   <button title="Increase margins" aria-label="Increase margins" data-gap="1"><svg viewBox="0 0 24 24"><path d="M2 4v16M22 4v16M2 12h7M22 12h-7M5 8l4 4-4 4M19 8l-4 4 4 4"/></svg></button>
   </div>
-  <button id="save" title="Download an HTML copy with the book name and page number" aria-label="Save copy"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg><span>Save copy</span></button>
+  <button id="save" title="Save this page to the site" aria-label="Save copy"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg><span>Save</span></button>
  </div>
 </header>
 <main id="book" tabindex="0">
@@ -118,8 +119,30 @@ p+h1{margin-top:1.2em}
 const $ = id => document.getElementById(id)
 const book = $('book'), page = $('page'), saved = $('saved'), file = $('file')
 let pages, current, openedBook
-let pending = book.dataset.book || ''
-if(pending) $('save').disabled = true
+const api = 'https://api.github.com/repos/johnnyboisssss/johnnyboisssss.github.io/contents/Reader.html'
+const key = 'reader-github-token'
+const begin = '<!-- READER_'+'PROGRESS_BEGIN -->', end = '<!-- READER_'+'PROGRESS_END -->'
+let progress = Object.create(null)
+$('token').onclick = () => {
+  const value = prompt('Paste a GitHub token with Contents read and write access to this repository. Leave empty to remove the stored token.', '')
+  if(value === null) return
+  if(value.trim()) localStorage.setItem(key,value.trim())
+  else localStorage.removeItem(key)
+}
+async function latest(token = ''){
+  const headers = {Accept:'application/vnd.github+json'}
+  if(token) headers.Authorization = 'Bearer '+token
+  const response = await fetch(api+'?ref=main', {headers,cache:'no-store'})
+  if(!response.ok) throw Error('GitHub could not read the reader (HTTP '+response.status+').')
+  const info = await response.json()
+  if(info.encoding !== 'base64' || !info.content) throw Error('GitHub did not return the reader contents.')
+  const text = new TextDecoder().decode(Uint8Array.from(atob(info.content.replace(/\s/g,'')),c=>c.charCodeAt(0)))
+  const a = text.indexOf(begin), b = text.indexOf(end)
+  if(a<0 || b<a || text.indexOf(begin,a+begin.length)>=0) throw Error('The site has not been updated with shared saving yet.')
+  const data = JSON.parse(text.slice(a+begin.length,b))
+  if(!data || Array.isArray(data) || typeof data !== 'object') throw Error('The saved progress list is invalid.')
+  return {info,text,a,b,data}
+}
 function track(){
   const top = Math.max(0,book.scrollTop) + 1
   while(current>0 && pages[current].offsetTop>top) current--
@@ -140,11 +163,10 @@ function start(){
   current = 0
   $('total').textContent = pages.length
   page.style.width = Math.max(4,String(pages.length).length+2)+'ch'
-  $('back').disabled = !Number(saved.textContent) || !!pending
+  $('back').disabled = !Number(saved.textContent)
   document.title = $('name').textContent
   $('back').onclick = () => go(+saved.textContent)
-  if(!pending) $('back').onclick()
-  else track()
+  $('back').onclick()
 }
 book.onscroll = track
 page.onfocus = () => page.select()
@@ -163,29 +185,39 @@ $('tools').onclick = e => {
   book.style.setProperty(key, value)
   go(current+1, fraction)
 }
-$('save').onclick = () => {
+$('save').onclick = async () => {
+  if(!openedBook){ alert('Open a book first.'); return }
+  const token = localStorage.getItem(key)
+  if(!token){ alert('Set your GitHub token using Key first.'); return }
   track()
-  saved.textContent = current+1
-  $('back').disabled = false
-  const link = document.createElement('a')
-  link.download = 'Reader.html'
-  const copy = document.documentElement.cloneNode(true)
-  const copyBook = copy.querySelector('#book')
-  copyBook.removeAttribute('style')
-  copy.querySelector('#saved').removeAttribute('data-offset')
-  if(openedBook){
-    copyBook.replaceChildren()
-    const message = document.createElement('section')
-    const note = document.createElement('p')
-    note.textContent = 'Open '+openedBook+' to resume at page '+(current+1)+'.'
-    message.append(note)
-    copyBook.append(message)
-    copyBook.dataset.book = openedBook
-  }
-  link.href = URL.createObjectURL(new Blob(['<!doctype html>\n',copy.outerHTML],{type:'text/html;charset=utf-8'}))
-  link.click()
-  setTimeout(()=>URL.revokeObjectURL(link.href),30000)
+  const filename = openedBook, number = current+1
+  $('save').disabled = true
+  try {
+    for(let attempt=0;attempt<3;attempt++){
+      const {info,text,a,b,data} = await latest(token)
+      Object.defineProperty(data,filename,{value:number,enumerable:true,writable:true,configurable:true})
+      const updated = text.slice(0,a+begin.length)+'\n'+JSON.stringify(data).replace(/</g,'\\u003c')+'\n'+text.slice(b)
+      const bytes = new TextEncoder().encode(updated)
+      let binary = ''
+      for(let i=0;i<bytes.length;i+=8192) binary += String.fromCharCode(...bytes.subarray(i,i+8192))
+      const response = await fetch(api,{
+        method:'PUT',headers:{Accept:'application/vnd.github+json',Authorization:'Bearer '+token,'Content-Type':'application/json'},
+        body:JSON.stringify({message:'Save reading progress',content:btoa(binary),sha:info.sha,branch:'main'})
+      })
+      if(response.status===409 || response.status===422 && attempt<2) continue
+      if(!response.ok) throw Error('GitHub could not save progress (HTTP '+response.status+'). Check the token and its repository permissions.')
+      progress = data
+      if(openedBook===filename){
+        saved.textContent = number
+        $('back').disabled = false
+      }
+      return
+    }
+    throw Error('The site changed while saving. Please try again.')
+  } catch(e){ alert(e.message) }
+  finally { $('save').disabled = false }
 }
+
 start()
 
 // Load the compressed, local file parsers only when needed.
@@ -206,7 +238,7 @@ function add(parent,tag,text){
   return el
 }
 
-// Keep image data in the saved book. Only open it on demand.
+// Open embedded images on demand.
 function picture(section,src,alt=''){
   const links = section.getElementsByTagName('a'), count = links.length
   if(count===1) links[0].textContent = 'View image 1 ↗'
@@ -412,12 +444,15 @@ file.onchange = async () => {
     if(!out.childElementCount) throw Error('No readable text found in this EPUB.')
     book.replaceChildren(out)
     $('name').textContent = f.name
-    if(f.name !== pending){
-      saved.textContent = '—'
-    }
-    pending = ''
-    delete book.dataset.book
     openedBook = f.name
+    try {
+      progress = (await latest()).data
+      const n = Object.prototype.hasOwnProperty.call(progress,f.name) ? progress[f.name] : 0
+      saved.textContent = Number.isSafeInteger(n) && n>0 ? n : '—'
+    } catch(e){
+      saved.textContent = '—'
+      alert('Could not load saved progress. '+e.message)
+    }
     start()
   } catch(e){
     $('name').textContent = document.title
@@ -427,6 +462,9 @@ file.onchange = async () => {
   }
 }
 </script>
+<!-- READER_PROGRESS_BEGIN -->
+{}
+<!-- READER_PROGRESS_END -->
 <!-- fflate (ZIP reader)
 MIT License
 
